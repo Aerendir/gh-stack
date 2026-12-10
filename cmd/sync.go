@@ -131,8 +131,15 @@ func runSync(cfg *config.Config, opts *syncOptions) error {
 		return ErrSilent
 	}
 	if err := git.FetchBranches(remote, activeBranchNames(s)); err != nil {
-		cfg.Errorf("failed to fetch stack branches from %s: %v", remote, err)
-		return ErrSilent
+		// A PR merged outside of sync (for example with `gh stack merge`) is
+		// still active in the stack file, and its head branch may already be
+		// deleted on the remote, which fails the whole fetch. Refresh PR state
+		// from GitHub so merged branches drop out of the active set, then retry.
+		_ = syncStackPRs(cfg, s)
+		if err := git.FetchBranches(remote, activeBranchNames(s)); err != nil {
+			cfg.Errorf("failed to fetch stack branches from %s: %v", remote, err)
+			return ErrSilent
+		}
 	}
 
 	// --- Step 1b: Reconcile remote-ahead stack changes ---

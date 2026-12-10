@@ -2914,3 +2914,59 @@ func TestSync_BaseRetargetReviewCases(t *testing.T) {
 		return runSync(cfg, &syncOptions{remote: "origin", acceptBaseChange: accept})
 	})
 }
+
+// TestSync_MergedOutsideSync_BranchDeletedFromRemote verifies that sync does
+// not fail when a PR was merged outside of sync (for example with
+// `gh stack merge`), so the stack file still lists its branch as active, and
+// the remote has already deleted that branch. The first fetch fails on the
+// missing ref; sync refreshes PR state from GitHub, drops the merged branch
+// from the fetch, and continues.
+func TestSync_MergedOutsideSync_BranchDeletedFromRemote(t *testing.T) {
+	s := stack.Stack{
+		Trunk: stack.BranchRef{Branch: "main"},
+		Branches: []stack.BranchRef{
+			{Branch: "b1", PullRequest: &stack.PullRequestRef{Number: 101}},
+			{Branch: "b2", PullRequest: &stack.PullRequestRef{Number: 102}},
+		},
+	}
+	tmpDir := t.TempDir()
+	writeStackFile(t, tmpDir, s)
+
+	var fetches [][]string
+	mock := newSyncMockNoRebase(tmpDir, "b2")
+	mock.FetchBranchesFn = func(_ string, branches []string) error {
+		fetches = append(fetches, append([]string(nil), branches...))
+		for _, b := range branches {
+			if b == "b1" {
+				return fmt.Errorf("fatal: couldn't find remote ref refs/heads/b1")
+			}
+		}
+		return nil
+	}
+
+	ghMock := &github.MockClient{
+		FindPRByNumberFn: func(n int) (*github.PullRequest, error) {
+			switch n {
+			case 101:
+				return &github.PullRequest{Number: 101, State: "MERGED", Merged: true, HeadRefName: "b1", HeadRefOID: "b1-merged-head", BaseRefName: "main"}, nil
+			case 102:
+				return &github.PullRequest{Number: 102, State: "OPEN", HeadRefName: "b2", BaseRefName: "b1"}, nil
+			}
+			return nil, nil
+		},
+	}
+
+	output, err := runSyncCfg(t, mock, func(cfg *config.Config) { cfg.GitHubClientOverride = ghMock })
+	require.NoError(t, err, output)
+	assert.NotContains(t, output, "failed to fetch stack branches")
+
+	require.GreaterOrEqual(t, len(fetches), 2)
+	assert.Contains(t, fetches[0], "b1")
+	assert.NotContains(t, fetches[1], "b1")
+	assert.Contains(t, fetches[1], "b2")
+
+	sf, err := stack.Load(tmpDir)
+	require.NoError(t, err)
+	require.NotNil(t, sf.Stacks[0].Branches[0].PullRequest)
+	assert.True(t, sf.Stacks[0].Branches[0].PullRequest.Merged)
+}
